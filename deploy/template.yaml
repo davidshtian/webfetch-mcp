@@ -1,0 +1,249 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  webfetch-mcp - a read-only web fetching MCP server (static fetch + headless browser, SSRF guarded)
+  on Amazon Bedrock AgentCore Runtime, exposed through an AgentCore Gateway with IAM (SigV4) auth.
+  Creates a new gateway, or attaches to an existing one.
+
+Metadata:
+  cfn-lint:
+    config:
+      # ExistingGatewayRoleName defaults to "" and is only used when ExistingGatewayId is set
+      # (enforced by the Rules section below), which cfn-lint cannot see
+      ignore_checks: [W1030]
+
+Parameters:
+  ImageUri:
+    Type: String
+    Description: linux/arm64 image in ECR with an immutable tag (deploy.sh builds and pushes it).
+  EcrRepositoryName:
+    Type: String
+    Default: webfetch-mcp
+  NamePrefix:
+    Type: String
+    Default: webfetch
+    AllowedPattern: "[a-zA-Z][a-zA-Z0-9]{0,20}"
+    Description: Prefix for IAM roles, runtime and gateway names.
+  AcceptLanguage:
+    Type: String
+    Default: "en,*;q=0.5"
+    Description: Accept-Language header sent to sites (e.g. "zh-CN,zh;q=0.9,en;q=0.8").
+  ExistingGatewayId:
+    Type: String
+    Default: ""
+    Description: Leave empty to create a new gateway. Otherwise the ID of an existing MCP gateway (AWS_IAM inbound).
+  ExistingGatewayRoleName:
+    Type: String
+    Default: ""
+    Description: Required with ExistingGatewayId - the existing gateway's service role (gets InvokeAgentRuntime).
+  RuntimePlatform:
+    Type: String
+    Default: V2
+    AllowedValues: [V1, V2]
+    Description: V2 enables snapshot warmup and sessions on a new gateway. V1 keeps the original per-call setup.
+  IdleSessionTimeout:
+    Type: Number
+    Default: 900
+    MinValue: 60
+    MaxValue: 28800
+    Description: >
+      V2 only. Seconds a runtime session (microVM) stays up without requests. Longer keeps the browser and page
+      cache warm across pauses; the idle memory is billed. A new session starts from the V2 snapshot.
+  GatewaySessionTimeout:
+    Type: Number
+    Default: 28800
+    MinValue: 900
+    MaxValue: 28800
+    Description: >
+      Seconds a client's gateway MCP session lives (V2 with a new gateway only). Calls to this target
+      can reuse its runtime session while that session is active.
+
+Conditions:
+  CreateGateway: !Equals [!Ref ExistingGatewayId, ""]
+  UseExistingGateway: !Not [!Condition CreateGateway]
+  UseV2: !Equals [!Ref RuntimePlatform, V2]
+
+Rules:
+  ExistingGatewayNeedsRole:
+    RuleCondition: !Not [!Equals [!Ref ExistingGatewayId, ""]]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref ExistingGatewayRoleName, ""]]
+        AssertDescription: ExistingGatewayRoleName is required when ExistingGatewayId is set.
+
+Resources:
+  # ------------------------------------------------------------------ runtime
+  RuntimeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${NamePrefix}-runtime-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: bedrock-agentcore.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { aws:SourceAccount: !Ref AWS::AccountId }
+              ArnLike: { aws:SourceArn: !Sub "arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:*" }
+      Policies:
+        - PolicyName: least-privilege
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: PullOwnImage
+                Effect: Allow
+                Action: [ecr:BatchGetImage, ecr:GetDownloadUrlForLayer]
+                Resource: !Sub "arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/${EcrRepositoryName}"
+              - Sid: EcrToken
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Sid: Logs
+                Effect: Allow
+                Action: [logs:CreateLogGroup, logs:DescribeLogStreams, logs:CreateLogStream, logs:PutLogEvents]
+                Resource:
+                  - !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/*"
+                  - !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/*:log-stream:*"
+              - Sid: LogGroupsList
+                Effect: Allow
+                Action: logs:DescribeLogGroups
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:*"
+              - Sid: Metrics
+                Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: "*"
+                Condition: { StringEquals: { cloudwatch:namespace: bedrock-agentcore } }
+      # deliberately no model / data permissions: the server calls no AI models and stores nothing
+
+  Runtime:
+    Type: AWS::BedrockAgentCore::Runtime
+    Properties:
+      AgentRuntimeName: !Sub "${NamePrefix}_mcp"
+      Description: Read-only web fetching MCP server (static + headless browser, SSRF guarded)
+      RoleArn: !GetAtt RuntimeRole.Arn
+      AgentRuntimeArtifact:
+        ContainerConfiguration:
+          ContainerUri: !Ref ImageUri
+      NetworkConfiguration:
+        NetworkMode: PUBLIC          # needs internet egress; the SSRF guard runs inside the container
+      ProtocolConfiguration: MCP     # stateless Streamable HTTP on 0.0.0.0:8000/mcp
+      # V2: sessions start from a snapshot taken after the /warmup hook (imports done, Chromium files
+      # in memory) instead of booting the container per session
+      PlatformVersion: !Ref RuntimePlatform
+      HooksConfiguration: !If
+        - UseV2
+        - Build:
+            Warmup:
+              Action:
+                HttpPost:
+                  Path: /warmup
+        - !Ref AWS::NoValue
+      LifecycleConfiguration: !If
+        - UseV2
+        - IdleRuntimeSessionTimeout: !Ref IdleSessionTimeout
+          MaxLifetime: 28800
+        - !Ref AWS::NoValue
+      EnvironmentVariables:
+        ACCEPT_LANGUAGE: !Ref AcceptLanguage
+        PREWARM_BROWSER: !If [UseV2, "1", "0"]
+      # no AuthorizerConfiguration -> IAM (SigV4) inbound for the gateway or a direct client
+
+  # ------------------------------------------------------------------ gateway (new)
+  GatewayRole:
+    Type: AWS::IAM::Role
+    Condition: CreateGateway
+    Properties:
+      RoleName: !Sub "${NamePrefix}-gateway-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: bedrock-agentcore.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { aws:SourceAccount: !Ref AWS::AccountId }
+              ArnLike: { aws:SourceArn: !Sub "arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:*" }
+
+  Gateway:
+    Type: AWS::BedrockAgentCore::Gateway
+    Condition: CreateGateway
+    Properties:
+      Name: !Sub "${NamePrefix}-gateway"
+      Description: MCP gateway for webfetch-mcp (IAM / SigV4 inbound)
+      ProtocolType: MCP
+      # sessions: a client's tool calls go to the same runtime session (microVM) instead of a new one
+      # per call, so the browser, DNS/TLS state and page cache are reused
+      ProtocolConfiguration: !If
+        - UseV2
+        - Mcp:
+            SessionConfiguration:
+              SessionTimeoutInSeconds: !Ref GatewaySessionTimeout
+        - !Ref AWS::NoValue
+      AuthorizerType: AWS_IAM
+      RoleArn: !GetAtt GatewayRole.Arn
+
+  # ------------------------------------------------------------------ gateway -> runtime permission
+  NewGatewayInvokeRuntime:
+    Type: AWS::IAM::RolePolicy
+    Condition: CreateGateway
+    Properties:
+      RoleName: !Ref GatewayRole
+      PolicyName: invoke-webfetch-runtime
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: bedrock-agentcore:InvokeAgentRuntime
+            Resource: [!GetAtt Runtime.AgentRuntimeArn, !Sub "${Runtime.AgentRuntimeArn}/*"]
+
+  ExistingGatewayInvokeRuntime:
+    Type: AWS::IAM::RolePolicy
+    Condition: UseExistingGateway
+    Properties:
+      RoleName: !Ref ExistingGatewayRoleName
+      PolicyName: invoke-webfetch-runtime
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: bedrock-agentcore:InvokeAgentRuntime
+            Resource: [!GetAtt Runtime.AgentRuntimeArn, !Sub "${Runtime.AgentRuntimeArn}/*"]
+
+  # ------------------------------------------------------------------ target
+  Target:
+    Type: AWS::BedrockAgentCore::GatewayTarget
+    # the gateway lists the runtime's tools when the target is created, so the permission must exist first
+    DependsOn: PermissionReady
+    Properties:
+      GatewayIdentifier: !If [CreateGateway, !Ref Gateway, !Ref ExistingGatewayId]
+      Name: webfetch
+      Description: Read-only web fetching (static + headless browser), links, scrape, images, screenshots
+      CredentialProviderConfigurations:
+        - CredentialProviderType: GATEWAY_IAM_ROLE
+          CredentialProvider:
+            IamCredentialProvider:
+              Service: bedrock-agentcore
+              Region: !Ref AWS::Region
+      TargetConfiguration:
+        Mcp:
+          McpServer:
+            # https://bedrock-agentcore.<region>.amazonaws.com/runtimes/<url-encoded runtime ARN>/invocations
+            Endpoint: !Sub
+              - "https://bedrock-agentcore.${AWS::Region}.amazonaws.com/runtimes/arn%3Aaws%3Abedrock-agentcore%3A${AWS::Region}%3A${AWS::AccountId}%3Aruntime%2F${Id}/invocations?qualifier=DEFAULT"
+              - Id: !GetAtt Runtime.AgentRuntimeId
+
+  # joins the two conditional policies so the target can depend on whichever one exists
+  PermissionReady:
+    Type: AWS::CloudFormation::WaitConditionHandle
+    Metadata:
+      Ready: !If [CreateGateway, !Ref NewGatewayInvokeRuntime, !Ref ExistingGatewayInvokeRuntime]
+
+Outputs:
+  RuntimeArn:
+    Value: !GetAtt Runtime.AgentRuntimeArn
+  GatewayId:
+    Value: !If [CreateGateway, !Ref Gateway, !Ref ExistingGatewayId]
+  GatewayUrl:
+    Condition: CreateGateway
+    Value: !GetAtt Gateway.GatewayUrl
+  ToolPrefix:
+    Value: "webfetch___"

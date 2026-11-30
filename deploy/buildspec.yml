@@ -1,0 +1,7 @@
+# CodeBuild project buildspec (NO_SOURCE, arm64, privileged for docker builds).
+# SRC_S3 = s3://bucket/key of a `git archive --format=zip` of this repo; everything else is in deploy/ci.sh.
+version: 0.2
+phases:
+  build:
+    commands:
+      - aws s3 cp "$SRC_S3" /tmp/src.zip --only-show-errors && mkdir -p /tmp/src && cd /tmp/src && unzip -q /tmp/src.zip && bash deploy/ci.sh

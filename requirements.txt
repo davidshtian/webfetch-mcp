@@ -1,0 +1,7 @@
+crawl4ai==0.9.6
+playwright==1.65.2
+mcp==1.30.0
+beautifulsoup4==4.15.0
+markdownify==1.2.4
+pypdf==7.1.1
+pillow==13.0.0

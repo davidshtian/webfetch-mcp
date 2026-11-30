@@ -1,0 +1,5 @@
+pytest
+pytest-asyncio
+mcp-proxy-for-aws      # tests/mcp_e2e.py --gateway
+boto3                  # tests/compare.py, tests/calibrate_tokens.py (token counting via Bedrock)
+numpy                  # tests/calibrate_tokens.py
